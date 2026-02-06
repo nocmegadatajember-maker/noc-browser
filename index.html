@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>noc Browser - Chrome Mode</title>
+    <style>
+        :root {
+            --primary: #2563eb;
+            --bg: #ffffff;
+            --surface: #f8fafc;
+            --border: #e2e8f0;
+            --text: #1e293b;
+            --shadow: 0 4px 6px -1px rgba(0,0,0,0.1);
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; font-family: 'Segoe UI', Roboto, Helvetica, sans-serif; }
+        body { height: 100vh; width: 100vw; background: var(--surface); display: flex; flex-direction: column; overflow: hidden; color: var(--text); }
+        
+        #workspace { flex: 1; display: flex; gap: 1px; padding: 0; overflow: hidden; background: var(--border); }
+        
+        .pane { flex: 1; display: flex; flex-direction: column; background: var(--bg); position: relative; min-width: 50px; min-height: 50px; }
+        .split-row { display: flex; width: 100%; height: 100%; gap: 1px; }
+        .split-col { display: flex; flex-direction: column; width: 100%; height: 100%; gap: 1px; }
+
+        /* Header ala Chrome (Omnibar style) */
+        .pane-header {
+            height: 36px; background: var(--surface); border-bottom: 1px solid var(--border);
+            display: flex; align-items: center; padding: 0 8px; gap: 8px;
+            position: absolute; top: 0; left: 0; right: 0; z-index: 10;
+            opacity: 0; transition: opacity 0.2s;
+        }
+        .pane:hover .pane-header { opacity: 1; }
+
+        .url-bar {
+            flex: 1; height: 28px; background: white; border: 1px solid var(--border);
+            border-radius: 14px; padding: 0 12px; font-size: 0.85rem;
+            display: flex; align-items: center; color: #555; box-shadow: inset 0 1px 2px rgba(0,0,0,0.05);
+        }
+        .url-bar:focus-within { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(37,99,235,0.1); outline: none; }
+        .url-bar input { border: none; width: 100%; background: transparent; outline: none; font-size: 0.85rem; }
+
+        .nav-btn { width: 28px; height: 28px; border-radius: 50%; border: none; background: transparent; cursor: pointer; display: flex; align-items: center; justify-content: center; color: #5f6368; }
+        .nav-btn:hover { background: rgba(0,0,0,0.05); }
+        .nav-btn svg { width: 16px; height: 16px; fill: currentColor; }
+
+        iframe { width: 100%; height: 100%; border: none; display: block; background: white; }
+        
+        .resizer { background: var(--border); flex-shrink: 0; z-index: 5; transition: background 0.2s; }
+        .resizer:hover { background: var(--primary); }
+        .resizer-h { width: 4px; cursor: col-resize; }
+        .resizer-v { height: 4px; cursor: row-resize; }
+
+        .fab {
+            position: fixed; bottom: 20px; right: 20px; width: 40px; height: 40px;
+            background: var(--primary); color: white; border: none; border-radius: 50%;
+            box-shadow: var(--shadow); cursor: pointer; z-index: 100;
+            display: flex; align-items: center; justify-content: center;
+        }
+        .fab:hover { transform: scale(1.1); }
+    </style>
+</head>
+<body>
+
+    <div id="workspace"></div>
+
+    <button class="fab" onclick="toggleNotes()" title="Notes">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg>
+    </button>
+
+    <div id="note-panel" style="display:none; position:fixed; bottom:70px; right:20px; width:300px; height:300px; background:white; box-shadow:var(--shadow); border-radius:8px; z-index:99; flex-direction:column; border:1px solid var(--border);">
+        <div style="padding:10px; border-bottom:1px solid var(--border); font-weight:600; display:flex; justify-content:space-between;">
+            <span>Quick Notes</span>
+            <span style="cursor:pointer" onclick="toggleNotes()">×</span>
+        </div>
+        <textarea id="note-area" style="flex:1; width:100%; border:none; padding:10px; resize:none;" placeholder="Catatan..."></textarea>
+    </div>
+
+    <script>
+        const workspace = document.getElementById('workspace');
+        const paneZoomLevels = new Map();
+
+        window.addEventListener('DOMContentLoaded', () => {
+            createPane();
+            loadNotes();
+        });
+
+        function processUrl(url) {
+            if (!url) return '';
+            if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+            
+            // Fix Google Sheets
+            if (url.includes('docs.google.com/spreadsheets') || url.includes('docs.google.com/document')) {
+                const idMatch = url.match(/\/d\/([a-zA-Z0-9-_]+)/);
+                if (idMatch && idMatch[1]) {
+                    if (url.includes('spreadsheets')) return `https://docs.google.com/spreadsheets/d/${idMatch[1]}/htmlembed`;
+                    if (url.includes('document')) return `https://docs.google.com/document/d/${idMatch[1]}/preview`;
+                }
+            }
+            return url;
+        }
+
+        function createPane(url = '', wrapper = null) {
+            const id = 'pane-' + Math.random().toString(36).substr(2, 9);
+            paneZoomLevels.set(id, 1.0);
+
+            const pane = document.createElement('div');
+            pane.className = 'pane';
+            pane.id = id;
+
+            // Header ala Chrome
+            const header = document.createElement('div');
+            header.className = 'pane-header';
+            header.innerHTML = `
+                <button class="nav-btn" onclick="split('${id}', 'row')" title="Split Vertikal"><svg viewBox="0 0 24 24"><path d="M3 19h18v-2H3v2zm0-6h18v-2H3v2zm0-8v2h18V5H3z"/></svg></button>
+                <button class="nav-btn" onclick="split('${id}', 'col')" title="Split Horizontal"><svg viewBox="0 0 24 24"><path d="M3 5v14h18V5H3zm16 12H5V7h14v10z"/></svg></button>
+                
+                <div class="url-bar">
+                    <svg style="width:14px; height:14px; fill:#5f6368; margin-right:8px;" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93h14c0 4.08-3.05 7.44-7 7.93z"/></svg>
+                    <input type="text" placeholder="Ketik URL..." value="${url}" onkeydown="if(event.key==='Enter') load('${id}', this.value)">
+                </div>
+
+                <button class="nav-btn" onclick="zoom('${id}', -0.1)" title="Zoom Out"><svg viewBox="0 0 24 24"><path d="M19 13H5v-2h14v2z"/></svg></button>
+                <button class="nav-btn" onclick="refresh('${id}')" title="Reload"><svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg></button>
+                <button class="nav-btn" onclick="zoom('${id}', 0.1)" title="Zoom In"><svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg></button>
+                <button class="nav-btn" onclick="close('${id}')" title="Close Tab"><svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
+            `;
+
+            // CONTENT
+            const content = document.createElement('div');
+            content.style.cssText = "flex-grow:1; overflow:hidden; background:white; position:relative;";
+            
+            const iframe = document.createElement('iframe');
+            iframe.id = 'iframe-' + id;
+            
+            // --- THE CHROME-LIKE MAGIC (ALLOW ATTRIBUTE) ---
+            // Memberikan izin maksimal: Clipboard, Autoplay, Fullscreen, Camera, Mic, dll.
+            // Ini membuat iframe berperilakuan semirip mungkin dengan browser asli.
+            iframe.allow = "accelerometer; autoplay; clipboard-read; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+            
+            // Referrer Policy untuk membantu beberapa situs internal
+            iframe.referrerpolicy = "no-referrer";
+            
+            // Sandbox yang sangat longgar (Hati-hati: ini menonaktifkan beberapa proteksi browser, tapi memaksimalkan kompatibilitas)
+            iframe.sandbox = "allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-top-navigation allow-presentation";
+            
+            content.appendChild(iframe);
+            pane.appendChild(header);
+            pane.appendChild(content);
+
+            if (wrapper) wrapper.appendChild(pane);
+            else workspace.appendChild(pane);
+
+            load(id, url);
+        }
+
+        function load(id, url) {
+            const iframe = document.getElementById('iframe-' + id);
+            if (iframe) iframe.src = processUrl(url);
+        }
+
+        function refresh(id) {
+            const input = document.querySelector(`#${id} .url-bar input`);
+            if(input) load(id, input.value);
+        }
+
+        function zoom(id, delta) {
+            let val = paneZoomLevels.get(id) || 1.0;
+            val = Math.max(0.5, Math.min(3.0, val + delta));
+            paneZoomLevels.set(id, val);
+            const iframe = document.getElementById('iframe-' + id);
+            if(iframe) iframe.style.zoom = val;
+        }
+
+        function split(id, dir) {
+            const pane = document.getElementById(id);
+            const parent = pane.parentElement;
+            const input = pane.querySelector('.url-bar input');
+            const url = input ? input.value : '';
+            const wrapper = document.createElement('div');
+            wrapper.className = dir === 'row' ? 'split-row' : 'split-col';
+            wrapper.style.flex = '1';
+            
+            createPane(url, wrapper);
+            createPane(url, wrapper);
+
+            const resizer = document.createElement('div');
+            resizer.className = `resizer ${dir === 'row' ? 'resizer-h' : 'resizer-v'}`;
+            let dragging = false;
+            resizer.onmousedown = () => dragging = true;
+            document.onmouseup = () => dragging = false;
+            document.onmousemove = (e) => {
+                if(!dragging) return;
+                const rect = wrapper.getBoundingClientRect();
+                const pct = dir === 'row' ? (e.clientX - rect.left)/rect.width*100 : (e.clientY - rect.top)/rect.height*100;
+                const panes = wrapper.querySelectorAll('.pane');
+                if(panes.length===2) {
+                    panes[0].style.flex = `0 0 ${pct}%`;
+                    panes[1].style.flex = `0 0 ${100-pct}%`;
+                }
+            };
+            wrapper.insertBefore(resizer, wrapper.children[1]);
+            parent.replaceChild(wrapper, pane);
+        }
+
+        function close(id) {
+            const pane = document.getElementById(id);
+            const parent = pane.parentElement;
+            if(parent === workspace) {
+                document.getElementById('iframe-'+id).src = 'about:blank';
+                pane.querySelector('input').value = '';
+            } else {
+                const remain = Array.from(parent.children).find(c => c !== pane && !c.classList.contains('resizer'));
+                if(remain) {
+                    remain.style.flex = '1'; remain.style.width='100%'; remain.style.height='100%';
+                    parent.parentElement.replaceChild(remain, parent);
+                }
+            }
+        }
+
+        function toggleNotes() {
+            const el = document.getElementById('note-panel');
+            el.style.display = el.style.display === 'flex' ? 'none' : 'flex';
+        }
+        function loadNotes() {
+            const s = localStorage.getItem('noc_chrome_notes');
+            if(s) document.getElementById('note-area').value = s;
+        }
+        document.getElementById('note-area').oninput = (e) => localStorage.setItem('noc_chrome_notes', e.target.value);
+    </script>
+</body>
+</html>
